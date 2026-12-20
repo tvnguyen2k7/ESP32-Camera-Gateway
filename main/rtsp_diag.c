@@ -20,12 +20,18 @@
 #define PACKET_SIZE 8192
 #define URL_SIZE 640
 typedef struct {
- int fd, pos, end, cseq, pt, channel, timeout, response_seq;
- bool connection_close, algorithm_explicit;
+ int fd, pos, end, cseq, pt, channel, rtcp_channel, timeout, response_seq;
+ char io_error[64];
+ bool connection_close, algorithm_explicit, write_failed;
  unsigned nc;
  bool have_seq, have_frame, streaming;
  uint16_t seq;
  uint32_t ts;
+ uint32_t source_ssrc, receiver_ssrc, base_seq, ext_seq, rr_received, prior_expected, prior_received;
+ uint32_t last_sr, sr_ssrc, transit;
+ int64_t sr_time, next_rr;
+ uint64_t jitter16;
+ bool have_source, have_transit, peer_bye;
  int64_t start, last_window, last_video;
  uint32_t window_bytes, window_frames;
  char rx[RX_SIZE], body[BODY_SIZE], packet[PACKET_SIZE];
@@ -68,11 +74,26 @@ void diag_wait(const char *state) {
  portEXIT_CRITICAL(&mux);
 }
 static int64_t now_ms(void){return esp_timer_get_time()/1000;}
+/* Preserve a partially received RTSP/TCP frame across transient recv timeouts.
+ * EOF, reset and a sustained stall have different diagnostic messages. */
+static int refill(conn_t *c){
+ int64_t deadline=now_ms()+12000;
+ for(;;){
+  int n=recv(c->fd,c->rx,sizeof(c->rx),0);
+  if(n>0){c->pos=0;c->end=n;c->io_error[0]=0;return n;}
+  if(n==0){snprintf(c->io_error,sizeof(c->io_error),"TCP peer closed");return -1;}
+  int e=errno;
+  if(e==EAGAIN||e==EWOULDBLOCK||e==EINTR||e==ETIMEDOUT){
+   if(now_ms()<deadline)continue;
+   snprintf(c->io_error,sizeof(c->io_error),"TCP receive stalled 12s");
+  }else if(e==ECONNRESET)snprintf(c->io_error,sizeof(c->io_error),"TCP peer reset (errno %d)",e);
+  else snprintf(c->io_error,sizeof(c->io_error),"TCP recv errno %d",e);
+  return -1;
+ }
+}
 static int byte_read(conn_t *c) {
  if(c->pos==c->end){
-  int n=recv(c->fd,c->rx,sizeof(c->rx),0);
-  if(n<=0)return -1;
-  c->pos=0;c->end=n;
+  if(refill(c)<0)return -1;
  }
  return (unsigned char)c->rx[c->pos++];
 }
@@ -80,9 +101,7 @@ static bool read_exact(conn_t *c, void *out, size_t n){
  unsigned char *dst=out;
  while(n){
   if(c->pos==c->end){
-   int k=recv(c->fd,c->rx,sizeof(c->rx),0);
-   if(k<=0)return false;
-   c->pos=0;c->end=k;
+   if(refill(c)<0)return false;
   }
   size_t k=(size_t)(c->end-c->pos);
   if(k>n)k=n;
@@ -109,13 +128,86 @@ static bool header(const char *line,const char *name,const char **v){
  while(**v==' '||**v=='\t')++*v;
  return true;
 }
-static bool send_all(int fd,const char *s){
- size_t left=strlen(s);
- while(left){int n=send(fd,s,left,0);if(n<=0)return false;s+=n;left-=(size_t)n;}
+static bool send_bytes(conn_t *c,const void *data,size_t left){
+ const unsigned char *p=data;
+ while(left){
+  int n=send(c->fd,p,left,0);
+  if(n<0&&errno==EINTR)continue;
+  if(n<=0){c->write_failed=true;snprintf(c->io_error,sizeof(c->io_error),"TCP send errno %d",n<0?errno:0);return false;}
+  p+=n;left-=(size_t)n;
+ }
  return true;
 }
 static uint16_t be16(const unsigned char *p){return (uint16_t)((p[0]<<8)|p[1]);}
 static uint32_t be32(const unsigned char *p){return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];}
+static void put32(unsigned char *p,uint32_t v){p[0]=(unsigned char)(v>>24);p[1]=(unsigned char)(v>>16);p[2]=(unsigned char)(v>>8);p[3]=(unsigned char)v;}
+static void rtcp_receive(conn_t *c,const unsigned char *p,size_t len){
+ c->stats.rtcp_rx++;
+ while(len>=4&&(p[0]>>6)==2){
+  size_t n=((size_t)be16(p+2)+1)*4;
+  if(n>len)break;
+  if(p[1]==200&&n>=28){
+   c->sr_ssrc=be32(p+4);
+   c->last_sr=(be32(p+8)<<16)|(be32(p+12)>>16);
+   c->sr_time=now_ms();c->stats.rtcp_sr++;
+  }else if(p[1]==203){
+   for(unsigned i=0;i<(p[0]&31)&&8+4*i<=n;i++){
+    if(c->have_source&&be32(p+4+4*i)==c->source_ssrc)c->peer_bye=true;
+   }
+  }
+  p+=n;len-=n;
+ }
+}
+/* Single H.264 source on the SETUP-negotiated RTCP channel.
+ * Report RR + SDES CNAME, with interval loss, highest sequence, jitter,
+ * and last SR/DLSR. TCP is ordered; discontinuities reset source tracking. */
+static void rr_track(conn_t *c,uint32_t source,uint16_t seq,uint32_t timestamp,int64_t now){
+ int16_t delta=(int16_t)(seq-(uint16_t)c->ext_seq);
+ if(!c->have_source||source!=c->source_ssrc||delta>3000||delta<-100){
+  c->have_source=true;c->source_ssrc=source;c->base_seq=c->ext_seq=seq;
+  c->rr_received=1;c->prior_expected=c->prior_received=0;
+  c->have_transit=false;c->jitter16=0;c->next_rr=now+1000;
+ }else{
+  if(delta>0)c->ext_seq+=(uint16_t)delta;
+  c->rr_received++;
+ }
+ uint32_t transit=(uint32_t)((uint64_t)now*90)-timestamp;
+ if(c->have_transit){
+  int64_t d=(int32_t)(transit-c->transit);
+  if(d<0)d=-d;
+  c->jitter16=(uint64_t)((int64_t)c->jitter16+d-(int64_t)((c->jitter16+8)>>4));
+ }
+ c->transit=transit;c->have_transit=true;
+}
+static bool rtcp_report(conn_t *c,int64_t now){
+ unsigned char b[80]={0};
+ unsigned char *p=b+4;
+ uint32_t expected=c->ext_seq-c->base_seq+1,ei=expected-c->prior_expected,ri=c->rr_received-c->prior_received;
+ int64_t lost=(int64_t)expected-c->rr_received,li=(int64_t)ei-ri;
+ unsigned fraction=ei&&li>0?(unsigned)((li*256)/ei):0;
+ if(fraction>255)fraction=255;
+ if(lost>8388607)lost=8388607;
+ if(lost<-8388608)lost=-8388608;
+ p[0]=0x81;p[1]=201;p[3]=7;put32(p+4,c->receiver_ssrc);put32(p+8,c->source_ssrc);
+ put32(p+12,((uint32_t)fraction<<24)|((uint32_t)lost&0xffffff));
+ put32(p+16,c->ext_seq);put32(p+20,(uint32_t)(c->jitter16>>4));
+ if(c->sr_time&&c->sr_ssrc==c->source_ssrc){
+  put32(p+24,c->last_sr);
+  put32(p+28,(uint32_t)((now-c->sr_time)*65536/1000));
+ }
+ unsigned char *s=p+32;
+ char cname[24];int cn=snprintf(cname,sizeof(cname),"mq-%08lx",(unsigned long)c->receiver_ssrc);
+ size_t sn=(size_t)(10+cn+1+3)&~(size_t)3;
+ s[0]=0x81;s[1]=202;s[3]=(unsigned char)(sn/4-1);put32(s+4,c->receiver_ssrc);
+ s[8]=1;s[9]=(unsigned char)cn;memcpy(s+10,cname,(size_t)cn);
+ size_t total=32+sn;
+ b[0]='$';b[1]=(unsigned char)c->rtcp_channel;b[2]=(unsigned char)(total>>8);b[3]=(unsigned char)total;
+ if(!send_bytes(c,b,total+4))return false;
+ c->prior_expected=expected;c->prior_received=c->rr_received;
+ c->stats.rtcp_tx++;c->next_rr=now+5000;
+ publish(c,NULL);
+ return true;
+}
 static void update_rates(conn_t *c,int64_t t){
  if(!c->start)return;
  c->stats.seconds=(uint32_t)((t-c->start)/1000);
@@ -133,7 +225,9 @@ static bool interleaved(conn_t *c){
  unsigned n=be16(h+1);
  size_t kept=n>sizeof(c->packet)?sizeof(c->packet):n;
  if(!read_exact(c,c->packet,kept)||!read_exact(c,NULL,n-kept))return false;
- if(!c->streaming||h[0]!=c->channel||n<12)return true;
+ if(!c->streaming)return true;
+ if(h[0]==c->rtcp_channel){if(n==kept)rtcp_receive(c,(const unsigned char*)c->packet,n);return true;}
+ if(h[0]!=c->channel||n<12)return true;
  const unsigned char *p=(const unsigned char*)c->packet;
  if((p[0]>>6)!=2||(p[1]&127)!=c->pt)return true;
  size_t off=12+(p[0]&15)*4;
@@ -146,6 +240,7 @@ static bool interleaved(conn_t *c){
  size_t payload=n-off;
  if((p[0]&32)&&n==kept){unsigned pad=p[n-1];if(!pad||pad>=payload)return true;payload-=pad;}
  uint16_t sq=be16(p+2);
+ rr_track(c,be32(p+8),sq,be32(p+4),now_ms());
  if(c->have_seq){
   uint16_t delta=(uint16_t)(sq-c->seq);
   if(delta>1&&delta<32768)c->stats.gaps+=delta-1;
@@ -312,7 +407,7 @@ static int read_response(conn_t *c,int b){
    if(t){int sec=atoi(t+8);if(sec>4&&sec<3600)c->timeout=sec;}
   }else if(status==200&&header(line,"Transport",&v)){
    const char *t=strstr(v,"interleaved=");
-   if(t){int ch=atoi(t+12);if(ch>=0&&ch<255)c->channel=ch;}
+   if(t){int ch=-1,rtcp=-1;int count=sscanf(t+12,"%d-%d",&ch,&rtcp);if(count>=1&&ch>=0&&ch<255){c->channel=ch;c->rtcp_channel=count==2&&rtcp>=0&&rtcp<=255?rtcp:ch+1;}}
   }
  }
  if(!read_exact(c,c->body,body_len))return -1;
@@ -337,16 +432,16 @@ static int response_read(conn_t *c,int expected){
 }
 static int send_request(conn_t *c,const char *method,const char *uri,const char *extra){
  if(!make_auth(c,method,uri))return -2;
- int n=snprintf(c->req,sizeof(c->req),"%s %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: MQ-Camera/0.1.3\r\n%s%s%s%s%s\r\n",
+ int n=snprintf(c->req,sizeof(c->req),"%s %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: MQ-Camera/0.1.4\r\n%s%s%s%s%s\r\n",
   method,uri,++c->cseq,c->session[0]?"Session: ":"",c->session,c->session[0]?"\r\n":"",c->authorization,extra);
- if(n<0||n>=(int)sizeof(c->req)||!send_all(c->fd,c->req))return -1;
+ if(n<0||n>=(int)sizeof(c->req)||!send_bytes(c,c->req,(size_t)n))return -1;
  return c->cseq;
 }
 static int open_socket(const camera_config_t *cfg);
 static bool reopen(conn_t *c){
  if(c->fd>=0)close(c->fd);
  c->fd=open_socket(c->cfg);
- c->pos=c->end=0;c->connection_close=false;c->cseq=0;
+ c->pos=c->end=0;c->connection_close=false;c->cseq=0;c->io_error[0]=0;c->write_failed=false;
  c->session[0]=0;c->base[0]=0;
  return c->fd>=0;
 }
@@ -449,7 +544,12 @@ static int open_socket(const camera_config_t *cfg){
     rc=rc>0&&getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&len)==0&&err==0?0:-1;
    }
    if(rc<0||fcntl(fd,F_SETFL,flags)<0){close(fd);fd=-1;}
-   else{struct timeval tv={.tv_sec=5};setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));}
+   else{
+    struct timeval rx={.tv_sec=1},tx={.tv_sec=3};
+    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&rx,sizeof(rx));
+    setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tx,sizeof(tx));
+    int on=1;setsockopt(fd,SOL_SOCKET,SO_KEEPALIVE,&on,sizeof(on));
+   }
   }
  }
  freeaddrinfo(ai);return fd;
@@ -458,11 +558,12 @@ static void fail_code(conn_t *c,const char *stage,int code){
  char message[112];
  if(code==401)snprintf(message,sizeof(message),"%s: 401 - authentication rejected",stage);
  else if(code==-2)snprintf(message,sizeof(message),"%s: unsupported authentication or header too long",stage);
- else if(code<0)snprintf(message,sizeof(message),"%s: connection/response error",stage);
+ else if(code<0)snprintf(message,sizeof(message),"%s: %s",stage,c->io_error[0]?c->io_error:"connection/response error");
  else snprintf(message,sizeof(message),"%s: RTSP %d",stage,code);
  if(code==401)auth_rejects++;
  snprintf(last_error,sizeof(last_error),"%s",message);
  c->stats.last_rtsp_code=code>0?code:0;
+ if(c->start)c->stats.seconds=(uint32_t)((now_ms()-c->start)/1000);
  c->stats.kbps=0;c->stats.fps_x10=0;publish(c,message);
 }
 static const char *keep_method(bool get){return get?"GET_PARAMETER":"OPTIONS";}
@@ -473,7 +574,7 @@ unsigned diag_run(const camera_config_t *cfg){
  conn_t *c=calloc(1,sizeof(*c));
  if(!c){diag_wait("Not enough heap for RTSP");return 10;}
  attempts++;
- c->cfg=cfg;c->fd=-1;c->pt=-1;c->timeout=60;
+ c->cfg=cfg;c->fd=-1;c->pt=-1;c->timeout=60;c->rtcp_channel=1;c->receiver_ssrc=esp_random();
  strcpy(c->stats.auth,"None");strcpy(c->stats.keepalive,"Not started");
  snprintf(c->url,sizeof(c->url),"rtsp://%s:%d%s",cfg->host,cfg->port,cfg->path);
  publish(c,"Connecting RTSP/TCP");
@@ -492,13 +593,14 @@ unsigned diag_run(const camera_config_t *cfg){
  status=request(c,"PLAY",c->aggregate,"");
  if(status!=200){fail_code(c,"PLAY",status);goto done;}
  publish(c,"PLAY OK; waiting for H.264 RTP");
- int interval=c->timeout/3;if(interval>10)interval=10;if(interval<2)interval=2;
- int64_t keep=now_ms()+(int64_t)interval*1000,deadline=0;
+ int interval=c->timeout/3;if(interval>5)interval=5;if(interval<2)interval=2;
+ int64_t keep=now_ms()+2000,deadline=0;
  int pending=0;
  bool prefer_get=false,keep_get=false,auth_retry=false,fallback_done=false;
  for(;;){
+  if(c->write_failed){fail_code(c,"RTSP send",-1);break;}
   int ready=readable(c,250);
-  if(ready<0){fail_code(c,"TCP select",-1);break;}
+  if(ready<0){if(errno==EINTR)continue;snprintf(c->io_error,sizeof(c->io_error),"TCP select errno %d",errno);fail_code(c,"TCP select",-1);break;}
   if(ready){
    int first=byte_read(c);
    if(first=='$'){
@@ -526,14 +628,17 @@ unsigned diag_run(const camera_config_t *cfg){
       if(!fallback_done){
        fallback_done=true;keep_get=!keep_get;auth_retry=false;
        pending=keep_send(c,keep_get);deadline=now_ms()+3000;
-      }else{keep=now_ms()+15000;prefer_get=false;}
+      }else{keep=now_ms()+(int64_t)interval*1000;prefer_get=false;}
      }
-     if(pending<0){pending=0;keep=now_ms()+15000;snprintf(c->stats.keepalive,sizeof(c->stats.keepalive),"Keepalive send failed; RTP continues");}
+     if(pending<0){pending=0;keep=now_ms()+(int64_t)interval*1000;snprintf(c->stats.keepalive,sizeof(c->stats.keepalive),"Keepalive send failed; RTP continues");}
      publish(c,NULL);
     }
    }
   }
   int64_t t=now_ms();
+  if(c->peer_bye){snprintf(c->io_error,sizeof(c->io_error),"Camera sent RTCP BYE");fail_code(c,"Stream ended",-1);break;}
+  if(c->have_source&&t>=c->next_rr&&!rtcp_report(c,t)){fail_code(c,"RTCP send",-1);break;}
+  if(c->io_error[0]){fail_code(c,"RTSP I/O",-1);break;}
   if(c->stats.packets&&!received){received=true;sessions++;publish(c,"Receiving H.264 RTP");}
   if(received&&t-c->start>=30000)failure_streak=0;
   if(t-c->last_video>12000){fail_code(c,"No video packets for 12s",-1);break;}
@@ -543,13 +648,13 @@ unsigned diag_run(const camera_config_t *cfg){
    if(!fallback_done){
     fallback_done=true;keep_get=!keep_get;auth_retry=false;
     pending=keep_send(c,keep_get);deadline=t+3000;
-    if(pending<0){pending=0;keep=t+15000;}
-   }else{keep=t+15000;prefer_get=false;}
+    if(pending<0){pending=0;keep=t+(int64_t)interval*1000;}
+   }else{keep=t+(int64_t)interval*1000;prefer_get=false;}
   }
   if(!pending&&t>=keep){
    keep_get=prefer_get;auth_retry=false;fallback_done=false;
    pending=keep_send(c,keep_get);deadline=t+3000;
-   if(pending<0){pending=0;keep=t+15000;snprintf(c->stats.keepalive,sizeof(c->stats.keepalive),"Keepalive send failed; RTP continues");publish(c,NULL);}
+   if(pending<0){pending=0;keep=t+(int64_t)interval*1000;snprintf(c->stats.keepalive,sizeof(c->stats.keepalive),"Keepalive send failed; RTP continues");publish(c,NULL);}
    else keep=t+(int64_t)interval*1000;
   }
  }
@@ -557,7 +662,7 @@ unsigned diag_run(const camera_config_t *cfg){
  if(c->fd>=0){
   /* Best effort: free the camera's session before reconnect. Never block
    * waiting for TEARDOWN when the camera has stopped responding. */
-  if(c->session[0]&&status!=401&&c->aggregate[0])send_request(c,"TEARDOWN",c->aggregate,"");
+  if(!c->io_error[0]&&c->session[0]&&status!=401&&c->aggregate[0])send_request(c,"TEARDOWN",c->aggregate,"");
   close(c->fd);
  }
  unsigned delay=4;

@@ -27,7 +27,7 @@ jobs:
           (cd dist && sha256sum *.bin > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: MQ-Camera-Gateway-v0.1.3
+          name: MQ-Camera-Gateway-v0.1.4
           path: dist/
           if-no-files-found: error
   release:
@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: MQ-Camera-Gateway-v0.1.3
+          name: MQ-Camera-Gateway-v0.1.4
           path: dist
       - name: Publish diagnostic firmware
         env:
@@ -47,5 +47,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          tag="v0.1.3-build-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" dist/* --target "$SHA" --title "MQ Camera Gateway v0.1.3 (build ${GITHUB_RUN_NUMBER})" --notes "RTSP stability update: nonblocking keepalive, Digest nonce handling, reconnect diagnostics. Hardware validation pending." --prerelease
+          tag="v0.1.4-build-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" dist/* --target "$SHA" --title "MQ Camera Gateway v0.1.4 (build ${GITHUB_RUN_NUMBER})" --notes "RTCP Receiver Reports, TCP fragment timeout recovery, earlier keepalive and distinct disconnect diagnostics. Hardware validation pending." --prerelease
