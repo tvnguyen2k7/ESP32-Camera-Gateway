@@ -1,0 +1,20 @@
+name: ESP32 firmware
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.3.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          idf.py set-target esp32
+          idf.py build
+          idf.py merge-bin -o firmware.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mq-camera-bootstrap
+          path: build/firmware.bin
+          if-no-files-found: error
