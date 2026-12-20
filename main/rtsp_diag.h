@@ -8,7 +8,10 @@ typedef struct {
 typedef struct {
  char state[112], auth[16], codec[16];
  uint32_t packets, bytes, frames, gaps, kbps, fps_x10, seconds, biggest_packet;
+ char last_error[112], keepalive[80];
+ uint32_t attempts, sessions, auth_rejects, longest_session, retry_seconds;
+ int last_rtsp_code;
 } diag_stats_t;
-void diag_run(const camera_config_t *cfg);
+unsigned diag_run(const camera_config_t *cfg);
 void diag_get(diag_stats_t *out);
 void diag_wait(const char *state);
