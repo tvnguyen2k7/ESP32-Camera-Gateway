@@ -69,7 +69,10 @@ static esp_err_t scan(httpd_req_t *r){
  httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
  httpd_resp_sendstr_chunk(r,"[");
  for(int i=0;i<n;i++){char line[256],hex[67];size_t len=strnlen((char*)aps[i].ssid,32);
- for(size_t j=0;j<len;j++)snprintf(hex+j*2,3,"%02x",aps[i].ssid[j]);hex[len*2]=0;
+ for(size_t j=0;j<len;j++) {
+  snprintf(hex+j*2,3,"%02x",aps[i].ssid[j]);
+ }
+ hex[len*2]=0;
  snprintf(line,sizeof(line),"%s{\"hex\":\"%s\",\"rssi\":%d,\"open\":%s}",i?",":"",hex,aps[i].rssi,aps[i].authmode==WIFI_AUTH_OPEN?"true":"false");
  httpd_resp_sendstr_chunk(r,line);}
  free(aps);httpd_resp_sendstr_chunk(r,"]");return httpd_resp_sendstr_chunk(r,NULL);
