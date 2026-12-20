@@ -55,10 +55,23 @@ static esp_err_t settings(httpd_req_t *r){
  httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");return httpd_resp_sendstr(r,out);
 }
 static bool via_setup_ap(httpd_req_t *r){
- struct sockaddr_in addr={0};socklen_t n=sizeof(addr);
+ struct sockaddr_storage addr={0};socklen_t n=sizeof(addr);
  if(getsockname(httpd_req_to_sockfd(r),(struct sockaddr*)&addr,&n)!=0)return false;
  esp_netif_ip_info_t ip={0};esp_netif_t *ap=esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
- return ap&&esp_netif_get_ip_info(ap,&ip)==ESP_OK&&addr.sin_family==AF_INET&&addr.sin_addr.s_addr==ip.ip.addr;
+ if(!ap||esp_netif_get_ip_info(ap,&ip)!=ESP_OK)return false;
+ if(addr.ss_family==AF_INET){
+  const struct sockaddr_in *v4=(const struct sockaddr_in*)&addr;
+  return v4->sin_addr.s_addr==ip.ip.addr;
+ }
+#if CONFIG_LWIP_IPV6
+ if(addr.ss_family==AF_INET6){
+  const struct sockaddr_in6 *v6=(const struct sockaddr_in6*)&addr;
+  const unsigned char prefix[12]={0,0,0,0,0,0,0,0,0,0,255,255};
+  const unsigned char *bytes=(const unsigned char*)&v6->sin6_addr;
+  return memcmp(bytes,prefix,12)==0&&memcmp(bytes+12,&ip.ip.addr,4)==0;
+ }
+#endif
+ return false;
 }
 static esp_err_t configure(httpd_req_t *r){
  if(!via_setup_ap(r))return httpd_resp_send_err(r,HTTPD_403_FORBIDDEN,"Connect to MQ-Camera-Setup before editing settings");
