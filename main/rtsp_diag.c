@@ -31,7 +31,9 @@ typedef struct {
  uint32_t last_sr, sr_ssrc, transit;
  int64_t sr_time, next_rr;
  uint64_t jitter16;
- bool have_source, have_transit, peer_bye;
+ bool have_source, have_transit, peer_bye, server_end;
+ bool have_au, have_idr, au_idr;
+ uint32_t au_ts, au_bytes, idr_ts, gop_bytes;
  int64_t start, last_window, last_video;
  uint32_t window_bytes, window_frames;
  char rx[RX_SIZE], body[BODY_SIZE], packet[PACKET_SIZE];
@@ -48,9 +50,12 @@ static diag_stats_t published={.state="Waiting for Wi-Fi/config"};
 /* Written only by the diagnostic task, copied to the HTTP task under mux. */
 static uint32_t attempts=0, sessions=0, auth_rejects=0, longest_session=0, failure_streak=0;
 static char last_error[112]="None";
+static uint32_t server_requests=0,control_errors=0;
+static char last_server_method[24]="None";
 static void history(diag_stats_t *s){
  s->attempts=attempts;s->sessions=sessions;s->auth_rejects=auth_rejects;
- s->longest_session=longest_session;
+ s->longest_session=longest_session;s->server_requests=server_requests;s->control_errors=control_errors;
+ snprintf(s->last_server_method,sizeof(s->last_server_method),"%s",last_server_method);
  snprintf(s->last_error,sizeof(s->last_error),"%s",last_error);
 }
 static void publish(conn_t *c, const char *state) {
@@ -114,7 +119,7 @@ static bool read_line(conn_t *c,char *out,size_t cap,int first){
  size_t n=0;
  int b=first;
  while(b>=0 && b!='\n'){
-  if(n+1>=cap)return false;
+  if(n+1>=cap){snprintf(c->io_error,sizeof(c->io_error),"RTSP line exceeds buffer");return false;}
   if(b!='\r')out[n++]=(char)b;
   b=byte_read(c);
  }
@@ -164,11 +169,15 @@ static void rtcp_receive(conn_t *c,const unsigned char *p,size_t len){
 static void rr_track(conn_t *c,uint32_t source,uint16_t seq,uint32_t timestamp,int64_t now){
  int16_t delta=(int16_t)(seq-(uint16_t)c->ext_seq);
  if(!c->have_source||source!=c->source_ssrc||delta>3000||delta<-100){
+  if(c->have_source){if(source!=c->source_ssrc)c->stats.source_changes++;else c->stats.seq_resets++;}
+  c->have_frame=false;c->have_au=false;c->have_idr=false;c->gop_bytes=0;
   c->have_source=true;c->source_ssrc=source;c->base_seq=c->ext_seq=seq;
   c->rr_received=1;c->prior_expected=c->prior_received=0;
   c->have_transit=false;c->jitter16=0;c->next_rr=now+1000;
  }else{
-  if(delta>0)c->ext_seq+=(uint16_t)delta;
+  if(delta>0){c->ext_seq+=(uint16_t)delta;if(delta>1){unsigned gap=(unsigned)delta-1;c->stats.gaps+=gap;if(gap>c->stats.largest_gap)c->stats.largest_gap=gap;}}
+  else if(delta==0)c->stats.duplicates++;
+  else c->stats.out_of_order++;
   c->rr_received++;
  }
  uint32_t transit=(uint32_t)((uint64_t)now*90)-timestamp;
@@ -219,6 +228,48 @@ static void update_rates(conn_t *c,int64_t t){
   publish(c,NULL);
  }
 }
+/* Inspect compressed H.264 only; no decoded image or full-frame allocation.
+ * These sizes help choose a future HLS buffer. Count IDR access units, not fragments. */
+static void nal_seen(conn_t *c,unsigned type){
+ if(type==5)c->au_idr=true;
+ else if(type==7)c->stats.sps++;
+ else if(type==8)c->stats.pps++;
+}
+static void h264_probe(conn_t *c,const unsigned char *p,size_t kept,size_t payload,uint32_t ts,bool marker){
+ if(!c->have_au||c->au_ts!=ts){
+  c->have_au=true;c->au_ts=ts;c->au_bytes=0;c->au_idr=false;
+ }
+ bool was_idr=c->au_idr;
+ unsigned type=p[0]&31;
+ if(type>=1&&type<=23)nal_seen(c,type);
+ else if(type==24){
+  size_t i=1;
+  while(i+2<=kept){
+   size_t n=be16(p+i);i+=2;
+   if(!n||n>kept-i){c->stats.bad_nal++;break;}
+   nal_seen(c,p[i]&31);i+=n;
+  }
+ }else if(type==28&&kept>=2){if(p[1]&128)nal_seen(c,p[1]&31);}
+ else c->stats.other_nal++;
+ if(c->au_idr&&!was_idr){
+  if(c->have_idr){
+   uint32_t d=ts-c->idr_ts;
+   if(d>0&&d<90000U*120){
+    uint32_t ms=d/90;
+    c->stats.idr_interval_ms=ms;
+    if(ms>c->stats.max_idr_interval_ms)c->stats.max_idr_interval_ms=ms;
+    if(c->gop_bytes>c->stats.max_gop_bytes)c->stats.max_gop_bytes=c->gop_bytes;
+   }
+  }
+  c->stats.idr_frames++;c->have_idr=true;c->idr_ts=ts;
+  /* SPS/PPS packets preceding the IDR can share its timestamp. */
+  c->gop_bytes=c->au_bytes;
+ }
+ c->au_bytes+=(uint32_t)payload;
+ if(c->have_idr)c->gop_bytes+=(uint32_t)payload;
+ if(c->au_bytes>c->stats.max_au_bytes)c->stats.max_au_bytes=c->au_bytes;
+ if(marker)c->stats.last_au_bytes=c->au_bytes;
+}
 static bool interleaved(conn_t *c){
  unsigned char h[3];
  if(!read_exact(c,h,3))return false;
@@ -227,9 +278,10 @@ static bool interleaved(conn_t *c){
  if(!read_exact(c,c->packet,kept)||!read_exact(c,NULL,n-kept))return false;
  if(!c->streaming)return true;
  if(h[0]==c->rtcp_channel){if(n==kept)rtcp_receive(c,(const unsigned char*)c->packet,n);return true;}
- if(h[0]!=c->channel||n<12)return true;
+ if(h[0]!=c->channel){c->stats.other_channel++;return true;}
+ if(n<12){c->stats.bad_rtp++;return true;}
  const unsigned char *p=(const unsigned char*)c->packet;
- if((p[0]>>6)!=2||(p[1]&127)!=c->pt)return true;
+ if((p[0]>>6)!=2||(p[1]&127)!=c->pt){c->stats.bad_rtp++;return true;}
  size_t off=12+(p[0]&15)*4;
  if(off>kept)return true;
  if(p[0]&16){
@@ -241,11 +293,10 @@ static bool interleaved(conn_t *c){
  if((p[0]&32)&&n==kept){unsigned pad=p[n-1];if(!pad||pad>=payload)return true;payload-=pad;}
  uint16_t sq=be16(p+2);
  rr_track(c,be32(p+8),sq,be32(p+4),now_ms());
- if(c->have_seq){
-  uint16_t delta=(uint16_t)(sq-c->seq);
-  if(delta>1&&delta<32768)c->stats.gaps+=delta-1;
- }
- c->seq=sq;c->have_seq=true;
+ c->stats.source_ssrc=c->source_ssrc;
+ if(n!=kept)c->stats.truncated_rtp++;
+ size_t inspect=kept-off;if(inspect>payload)inspect=payload;
+ if(inspect)h264_probe(c,p+off,inspect,payload,be32(p+4),(p[1]&128)!=0);
  c->stats.packets++;
  c->stats.bytes+=(uint32_t)payload;
  c->window_bytes+=(uint32_t)payload;
@@ -374,23 +425,55 @@ static int readable(conn_t *c,int ms){
  struct timeval tv={.tv_sec=ms/1000,.tv_usec=(ms%1000)*1000};
  return select(c->fd+1,&rd,NULL,NULL,&tv);
 }
+static int control_error(conn_t *c,const char *reason){
+ control_errors++;
+ if(!c->io_error[0])snprintf(c->io_error,sizeof(c->io_error),"%s",reason);
+ return -1;
+}
+/* RTSP is bidirectional. Camera keepalive requests must not be parsed as
+ * failed responses to our own requests or renew the client's Digest state. */
 static int read_response(conn_t *c,int b){
- char line[1024];int status=0;
+ char line[1024],method[24]="",version[16],extra[2];
+ int status=0,server_seq=-1;
  while(b=='\r'||b=='\n')b=byte_read(c);
- if(!read_line(c,line,sizeof(line),b)||sscanf(line,"RTSP/%*s %d",&status)!=1)return -1;
- c->challenge[0]=0;c->response_seq=-1;c->connection_close=false;
+ if(b<0)return control_error(c,"RTSP start EOF");
+ if(!isalpha((unsigned char)b)){
+  snprintf(c->io_error,sizeof(c->io_error),"Unexpected control byte 0x%02x",(unsigned)b);
+  return control_error(c,"Unexpected control byte");
+ }
+ if(!read_line(c,line,sizeof(line),b))return control_error(c,"RTSP start line incomplete");
+ bool server=false,server_session_ok=true;
+ if(!strncmp(line,"RTSP/1.0 ",9)){
+  char *e=NULL;long v=strtol(line+9,&e,10);
+  if(e==line+9||v<100||v>599||(*e&&*e!=' '))return control_error(c,"Invalid RTSP status line");
+  status=(int)v;
+  c->challenge[0]=0;c->response_seq=-1;c->connection_close=false;
+ }else if(sscanf(line,"%23[A-Z_] %*s %15s %1s",method,version,extra)==2&&!strcmp(version,"RTSP/1.0")){
+  server=true;
+ }else return control_error(c,"Unrecognized RTSP start line");
  char nextnonce[256]="";
  size_t body_len=0;
- for(;;){
-  if(!read_line(c,line,sizeof(line),byte_read(c)))return -1;
+ bool have_length=false;
+ for(unsigned count=0;;count++){
+  if(count>80)return control_error(c,"Too many RTSP headers");
+  if(!read_line(c,line,sizeof(line),byte_read(c)))return control_error(c,"RTSP header incomplete");
   if(!line[0])break;
   const char *v;
   if(header(line,"Content-Length",&v)){
    char *end=NULL;unsigned long n=strtoul(v,&end,10);
-   if(end==v||n>=BODY_SIZE)return -1;
-   body_len=n;
+   while(end&&(*end==' '||*end=='\t'))end++;
+   if(!isdigit((unsigned char)v[0])||!end||*end||n>=BODY_SIZE||(have_length&&n!=body_len))return control_error(c,"Invalid RTSP Content-Length");
+   body_len=n;have_length=true;
   }else if(header(line,"CSeq",&v)){
-   c->response_seq=atoi(v);
+   char *end=NULL;long seq=strtol(v,&end,10);
+   while(end&&(*end==' '||*end=='\t'))end++;
+   if(!isdigit((unsigned char)v[0])||!end||*end||seq<0||seq>2147483647L)return control_error(c,"Invalid RTSP CSeq");
+   if(server)server_seq=(int)seq;else c->response_seq=(int)seq;
+  }else if(server){
+   if(header(line,"Session",&v)){
+    size_t n=strcspn(v,"; \t");
+    if(c->session[0]&&(n!=strlen(c->session)||memcmp(c->session,v,n)))server_session_ok=false;
+   }
   }else if(header(line,"Connection",&v)){
    c->connection_close=!strncasecmp(v,"close",5);
   }else if(header(line,"WWW-Authenticate",&v)){
@@ -401,7 +484,7 @@ static int read_response(conn_t *c,int b){
    if(!strncmp(v,"rtsp://",7)&&strlen(v)<sizeof(c->base))strcpy(c->base,v);
   }else if(status==200&&header(line,"Session",&v)){
    size_t n=strcspn(v,"; \t");
-   if(n>=sizeof(c->session))return -1;
+   if(n>=sizeof(c->session))return control_error(c,"RTSP Session too long");
    memcpy(c->session,v,n);c->session[n]=0;
    const char *t=strstr(v,"timeout=");
    if(t){int sec=atoi(t+8);if(sec>4&&sec<3600)c->timeout=sec;}
@@ -410,8 +493,22 @@ static int read_response(conn_t *c,int b){
    if(t){int ch=-1,rtcp=-1;int count=sscanf(t+12,"%d-%d",&ch,&rtcp);if(count>=1&&ch>=0&&ch<255){c->channel=ch;c->rtcp_channel=count==2&&rtcp>=0&&rtcp<=255?rtcp:ch+1;}}
   }
  }
- if(!read_exact(c,c->body,body_len))return -1;
+ if(!read_exact(c,c->body,body_len))return control_error(c,"RTSP body incomplete");
  c->body[body_len]=0;
+ if(server){
+  if(server_seq<0)return control_error(c,"Camera RTSP request missing CSeq");
+  server_requests++;
+  snprintf(last_server_method,sizeof(last_server_method),"%s",method);
+  const char *answer="501 Not Implemented",*public="";
+  if(!server_session_ok)answer="454 Session Not Found";
+  else if(!strcmp(method,"OPTIONS")){answer="200 OK";public="Public: OPTIONS, GET_PARAMETER, SET_PARAMETER, TEARDOWN\r\n";}
+  else if(!strcmp(method,"GET_PARAMETER")||!strcmp(method,"SET_PARAMETER"))answer=body_len?"451 Parameter Not Understood":"200 OK";
+  else if(!strcmp(method,"TEARDOWN")&&c->session[0]){answer="200 OK";c->server_end=true;}
+  int n=snprintf(c->req,sizeof(c->req),"RTSP/1.0 %s\r\nCSeq: %d\r\n%s%s%s%sContent-Length: 0\r\n\r\n",answer,server_seq,public,c->session[0]?"Session: ":"",c->session,c->session[0]?"\r\n":"");
+  if(n<0||n>=(int)sizeof(c->req)||!send_bytes(c,c->req,(size_t)n))return control_error(c,"Camera request reply failed");
+  publish(c,NULL);
+  return 0;
+ }
  if(status>=200&&status<300&&nextnonce[0]&&!strcmp(c->auth,"Digest")&&(c->response_seq<0||c->response_seq==c->cseq))new_nonce(c,nextnonce);
  return status;
 }
@@ -426,13 +523,14 @@ static int response_read(conn_t *c,int expected){
   if(b=='\r'||b=='\n')continue;
   int status=read_response(c,b);
   if(status<0)return status;
+  if(status==0)continue;
   if(c->response_seq<0||c->response_seq==expected)return status;
  }
  return -1;
 }
 static int send_request(conn_t *c,const char *method,const char *uri,const char *extra){
  if(!make_auth(c,method,uri))return -2;
- int n=snprintf(c->req,sizeof(c->req),"%s %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: MQ-Camera/0.1.5\r\n%s%s%s%s%s\r\n",
+ int n=snprintf(c->req,sizeof(c->req),"%s %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: MQ-Camera/0.1.6\r\n%s%s%s%s%s\r\n",
   method,uri,++c->cseq,c->session[0]?"Session: ":"",c->session,c->session[0]?"\r\n":"",c->authorization,extra);
  if(n<0||n>=(int)sizeof(c->req)||!send_bytes(c,c->req,(size_t)n))return -1;
  return c->cseq;
@@ -518,13 +616,15 @@ static bool parse_sdp(conn_t *c){
    if(strlen(v)>=URL_SIZE)return false;
    if(video)strcpy(control,v);
    else if(!seen_media)strcpy(aggregate,v);
+  }else if(video&&!strncmp(line,"a=fmtp:",7)){
+   if(strstr(line,"sprop-parameter-sets="))c->stats.sdp_parameter_sets=1;
   }else if(video&&!strncmp(line,"a=rtpmap:",9)){
    int p=-1;char codec[32];
    if(sscanf(line+9,"%d %31[^/]",&p,codec)==2&&p>=0&&p<128&&!strcasecmp(codec,"H264"))pt=p;
   }
  }
  if(pt<0||!control[0])return false;
- c->pt=pt;strcpy(c->stats.codec,"H264");
+ c->pt=pt;c->stats.payload_type=(uint32_t)pt;strcpy(c->stats.codec,"H264");
  return resolve(c,control,c->track)&&resolve(c,aggregate,c->aggregate);
 }
 static int open_socket(const camera_config_t *cfg){
@@ -588,6 +688,7 @@ unsigned diag_run(const camera_config_t *cfg){
  publish(c,"H.264 detected; SETUP");
  status=request(c,"SETUP",c->track,"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
  if(status!=200){fail_code(c,"SETUP",status);goto done;}
+ c->stats.rtp_channel=(uint32_t)c->channel;c->stats.rtcp_channel=(uint32_t)c->rtcp_channel;
  if(!c->session[0]){snprintf(last_error,sizeof(last_error),"SETUP missing Session");publish(c,last_error);goto done;}
  c->streaming=true;c->start=c->last_window=c->last_video=now_ms();
  status=request(c,"PLAY",c->aggregate,"");
@@ -612,7 +713,7 @@ unsigned diag_run(const camera_config_t *cfg){
    }else{
     int code=read_response(c,first);
     if(code<0){fail_code(c,"RTSP response",-1);break;}
-    if(pending&&(c->response_seq<0||c->response_seq==pending)){
+    if(code>0&&pending&&(c->response_seq<0||c->response_seq==pending)){
      c->stats.last_rtsp_code=code;
      pending=0;
      if(code>=200&&code<300){
@@ -636,6 +737,7 @@ unsigned diag_run(const camera_config_t *cfg){
    }
   }
   int64_t t=now_ms();
+  if(c->server_end){snprintf(c->io_error,sizeof(c->io_error),"Camera requested TEARDOWN");fail_code(c,"Stream ended",-1);break;}
   if(c->peer_bye){snprintf(c->io_error,sizeof(c->io_error),"Camera sent RTCP BYE");fail_code(c,"Stream ended",-1);break;}
   if(c->have_source&&t>=c->next_rr&&!rtcp_report(c,t)){fail_code(c,"RTCP send",-1);break;}
   if(c->io_error[0]){fail_code(c,"RTSP I/O",-1);break;}

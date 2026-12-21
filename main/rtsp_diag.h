@@ -11,6 +11,10 @@ typedef struct {
  char last_error[112], keepalive[80];
  uint32_t attempts, sessions, auth_rejects, longest_session, retry_seconds;
  uint32_t rtcp_rx, rtcp_sr, rtcp_tx;
+ uint32_t server_requests, control_errors, source_changes, seq_resets, largest_gap, duplicates, out_of_order, source_ssrc;
+ uint32_t other_channel, bad_rtp, truncated_rtp, rtp_channel, rtcp_channel, payload_type;
+ uint32_t idr_frames, sps, pps, sdp_parameter_sets, bad_nal, other_nal, idr_interval_ms, max_idr_interval_ms, max_au_bytes, last_au_bytes, max_gop_bytes;
+ char last_server_method[24];
  int last_rtsp_code;
 } diag_stats_t;
 unsigned diag_run(const camera_config_t *cfg);
