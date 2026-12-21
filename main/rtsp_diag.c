@@ -789,7 +789,7 @@ unsigned diag_run(const camera_config_t *cfg){
   if(ready){
    if(!ensure_bytes(c,1,now_ms()+12000)){fail_code(c,"Stream closed",-1);break;}
    unsigned first=(unsigned char)c->rx[c->pos];
-   int64_t boundary_deadline=now_ms()+5000;
+   int64_t boundary_deadline=now_ms()+12000;
    if(first=='$'){
     if(!valid_boundary(c,false,boundary_deadline)){
      if(c->read_failed||!recover_boundary(c,first)){fail_code(c,"RTP framing",-1);break;}
