@@ -15,6 +15,7 @@ jobs:
         shell: bash
         run: |
           . /opt/esp/idf/export.sh
+          python tools/patch_http_compat.py
           idf.py set-target esp32
           idf.py build
           idf.py merge-bin -o firmware.bin
@@ -27,7 +28,7 @@ jobs:
           (cd dist && sha256sum *.bin > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: MQ-Camera-Gateway-v0.1.4
+          name: MQ-Camera-Gateway-v0.1.5
           path: dist/
           if-no-files-found: error
   release:
@@ -39,7 +40,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: MQ-Camera-Gateway-v0.1.4
+          name: MQ-Camera-Gateway-v0.1.5
           path: dist
       - name: Publish diagnostic firmware
         env:
@@ -47,5 +48,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          tag="v0.1.4-build-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" dist/* --target "$SHA" --title "MQ Camera Gateway v0.1.4 (build ${GITHUB_RUN_NUMBER})" --notes "RTCP Receiver Reports, TCP fragment timeout recovery, earlier keepalive and distinct disconnect diagnostics. Hardware validation pending." --prerelease
+          tag="v0.1.5-build-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" dist/* --target "$SHA" --title "MQ Camera Gateway v0.1.5 (build ${GITHUB_RUN_NUMBER})" --notes "Persistent configuration migration and verification, no automatic NVS erase, HTTP/1.0 compatibility and read-only LAN diagnostics. RTSP/RTCP retained. Hardware validation pending." --prerelease

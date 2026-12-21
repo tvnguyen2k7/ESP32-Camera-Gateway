@@ -432,7 +432,7 @@ static int response_read(conn_t *c,int expected){
 }
 static int send_request(conn_t *c,const char *method,const char *uri,const char *extra){
  if(!make_auth(c,method,uri))return -2;
- int n=snprintf(c->req,sizeof(c->req),"%s %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: MQ-Camera/0.1.4\r\n%s%s%s%s%s\r\n",
+ int n=snprintf(c->req,sizeof(c->req),"%s %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: MQ-Camera/0.1.5\r\n%s%s%s%s%s\r\n",
   method,uri,++c->cseq,c->session[0]?"Session: ":"",c->session,c->session[0]?"\r\n":"",c->authorization,extra);
  if(n<0||n>=(int)sizeof(c->req)||!send_bytes(c,c->req,(size_t)n))return -1;
  return c->cseq;
