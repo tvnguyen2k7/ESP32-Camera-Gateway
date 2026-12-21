@@ -22,7 +22,7 @@
 typedef struct {
  int fd, pos, end, cseq, pt, channel, rtcp_channel, timeout, response_seq;
  char io_error[64];
- bool connection_close, algorithm_explicit, write_failed;
+ bool connection_close, algorithm_explicit, write_failed, read_failed;
  unsigned nc;
  bool have_seq, have_frame, streaming;
  uint16_t seq;
@@ -51,10 +51,13 @@ static diag_stats_t published={.state="Waiting for Wi-Fi/config"};
 static uint32_t attempts=0, sessions=0, auth_rejects=0, longest_session=0, failure_streak=0;
 static char last_error[112]="None";
 static uint32_t server_requests=0,control_errors=0;
+static uint32_t framing_errors=0,resync_ok=0,resync_failed=0,resync_bytes=0,last_resync_skip=0,last_bad_byte=0;
 static char last_server_method[24]="None";
 static void history(diag_stats_t *s){
  s->attempts=attempts;s->sessions=sessions;s->auth_rejects=auth_rejects;
  s->longest_session=longest_session;s->server_requests=server_requests;s->control_errors=control_errors;
+ s->framing_errors=framing_errors;s->resync_ok=resync_ok;s->resync_failed=resync_failed;
+ s->resync_bytes=resync_bytes;s->last_resync_skip=last_resync_skip;s->last_bad_byte=last_bad_byte;
  snprintf(s->last_server_method,sizeof(s->last_server_method),"%s",last_server_method);
  snprintf(s->last_error,sizeof(s->last_error),"%s",last_error);
 }
@@ -81,20 +84,32 @@ void diag_wait(const char *state) {
 static int64_t now_ms(void){return esp_timer_get_time()/1000;}
 /* Preserve a partially received RTSP/TCP frame across transient recv timeouts.
  * EOF, reset and a sustained stall have different diagnostic messages. */
-static int refill(conn_t *c){
- int64_t deadline=now_ms()+12000;
- for(;;){
-  int n=recv(c->fd,c->rx,sizeof(c->rx),0);
-  if(n>0){c->pos=0;c->end=n;c->io_error[0]=0;return n;}
-  if(n==0){snprintf(c->io_error,sizeof(c->io_error),"TCP peer closed");return -1;}
+/* A lookahead can span TCP recv() calls without losing bytes. The
+ * existing RX buffer is compacted only when more bytes are needed. */
+static bool ensure_bytes(conn_t *c,size_t need,int64_t deadline){
+ if(need>sizeof(c->rx))return false;
+ if((size_t)(c->end-c->pos)>=need)return true;
+ if(c->pos){int n=c->end-c->pos;memmove(c->rx,c->rx+c->pos,(size_t)n);c->pos=0;c->end=n;}
+ while((size_t)c->end<need){
+  if(now_ms()>=deadline){
+   snprintf(c->io_error,sizeof(c->io_error),"TCP receive deadline");c->read_failed=true;return false;
+  }
+  int n=recv(c->fd,c->rx+c->end,sizeof(c->rx)-(size_t)c->end,0);
+  if(n>0){c->end+=n;c->io_error[0]=0;continue;}
+  c->read_failed=true;
+  if(n==0){snprintf(c->io_error,sizeof(c->io_error),"TCP peer closed");return false;}
   int e=errno;
   if(e==EAGAIN||e==EWOULDBLOCK||e==EINTR||e==ETIMEDOUT){
-   if(now_ms()<deadline)continue;
-   snprintf(c->io_error,sizeof(c->io_error),"TCP receive stalled 12s");
+   if(now_ms()<deadline){c->read_failed=false;continue;}
+   snprintf(c->io_error,sizeof(c->io_error),"TCP receive deadline");
   }else if(e==ECONNRESET)snprintf(c->io_error,sizeof(c->io_error),"TCP peer reset (errno %d)",e);
   else snprintf(c->io_error,sizeof(c->io_error),"TCP recv errno %d",e);
-  return -1;
+  return false;
  }
+ return true;
+}
+static int refill(conn_t *c){
+ return ensure_bytes(c,1,now_ms()+12000)?c->end-c->pos:-1;
 }
 static int byte_read(conn_t *c) {
  if(c->pos==c->end){
@@ -120,6 +135,7 @@ static bool read_line(conn_t *c,char *out,size_t cap,int first){
  int b=first;
  while(b>=0 && b!='\n'){
   if(n+1>=cap){snprintf(c->io_error,sizeof(c->io_error),"RTSP line exceeds buffer");return false;}
+  if(b!='\r'&&b!='\t'&&(b<32||b>126)){snprintf(c->io_error,sizeof(c->io_error),"Non-text byte in RTSP line 0x%02x",(unsigned)b);return false;}
   if(b!='\r')out[n++]=(char)b;
   b=byte_read(c);
  }
@@ -146,6 +162,73 @@ static bool send_bytes(conn_t *c,const void *data,size_t left){
 static uint16_t be16(const unsigned char *p){return (uint16_t)((p[0]<<8)|p[1]);}
 static uint32_t be32(const unsigned char *p){return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];}
 static void put32(unsigned char *p,uint32_t v){p[0]=(unsigned char)(v>>24);p[1]=(unsigned char)(v>>16);p[2]=(unsigned char)(v>>8);p[3]=(unsigned char)v;}
+/* Inspect the interleaved header before committing its announced length.
+ * During recovery demand the negotiated video channel, payload type, same
+ * SSRC and plausible sequence. Random '$' bytes inside H.264 are not enough. */
+static bool valid_boundary(conn_t *c,bool recovering,int64_t deadline){
+ if(!ensure_bytes(c,4,deadline))return false;
+ const unsigned char *p=(const unsigned char*)c->rx+c->pos;
+ if(p[0]!='$')return false;
+ unsigned ch=p[1],n=be16(p+2);
+ if(ch==(unsigned)c->channel){
+  if(n<12||(recovering&&n>PACKET_SIZE))return false;
+  if(!ensure_bytes(c,16,deadline))return false;
+  p=(const unsigned char*)c->rx+c->pos;
+  if((p[4]>>6)!=2||(p[5]&127)!=c->pt||12U+(p[4]&15U)*4U>n)return false;
+  if(recovering){
+   if(!c->have_source||be32(p+12)!=c->source_ssrc)return false;
+   int16_t delta=(int16_t)(be16(p+6)-(uint16_t)c->ext_seq);
+   if(delta<-100||delta>3000)return false;
+  }
+  return true;
+ }
+ if(recovering)return false;
+ if(ch==(unsigned)c->rtcp_channel){
+  if(n<4||!ensure_bytes(c,8,deadline))return false;
+  p=(const unsigned char*)c->rx+c->pos;
+  return (p[4]>>6)==2&&p[5]>=192&&p[5]<=223&&((unsigned)be16(p+6)+1U)*4U<=n;
+ }
+ /* An unexpected channel is only consumed if its header is RTP/RTCP-like. */
+ if(n<4||!ensure_bytes(c,8,deadline))return false;
+ p=(const unsigned char*)c->rx+c->pos;
+ return (p[4]>>6)==2;
+}
+static bool control_boundary(conn_t *c,int64_t deadline){
+ static const char *const prefixes[]={"RTSP/1.0 ","OPTIONS ","GET_PARAMETER ","SET_PARAMETER ","TEARDOWN ","ANNOUNCE ","REDIRECT ","DESCRIBE ","SETUP ","PLAY ","PAUSE ","RECORD "};
+ if(!ensure_bytes(c,1,deadline))return false;
+ char first=c->rx[c->pos];
+ for(unsigned i=0;i<sizeof(prefixes)/sizeof(prefixes[0]);i++){
+  if(first!=prefixes[i][0])continue;
+  size_t n=strlen(prefixes[i]);
+  if(!ensure_bytes(c,n,deadline))return false;
+  if(!memcmp(c->rx+c->pos,prefixes[i],n))return true;
+ }
+ return false;
+}
+static bool recover_boundary(conn_t *c,unsigned first){
+ framing_errors++;last_bad_byte=first;last_resync_skip=0;
+ int64_t deadline=now_ms()+5000;
+ uint32_t skipped=0;
+ /* Keep the unread candidate in RX for the ordinary parser. Limit time and
+  * bytes, so a dead or corrupt camera cannot leave the task spinning. */
+ while(skipped<65536&&now_ms()<deadline&&!c->read_failed&&!c->write_failed){
+  if(!ensure_bytes(c,1,deadline))break;
+  if(c->rx[c->pos]=='$'&&valid_boundary(c,true,deadline)){
+   resync_ok++;resync_bytes+=skipped;last_resync_skip=skipped;
+   c->io_error[0]=0;
+   /* Do not count an access unit/GOP spanning corrupt bytes as complete. */
+   c->have_au=false;c->have_idr=false;c->have_frame=false;c->gop_bytes=0;
+   snprintf(last_error,sizeof(last_error),"TCP framing recovered; skipped %lu bytes",(unsigned long)skipped);
+   publish(c,"Receiving H.264 RTP");
+   return true;
+  }
+  if(c->read_failed)break;
+  c->pos++;skipped++;
+ }
+ resync_failed++;resync_bytes+=skipped;last_resync_skip=skipped;
+ if(!c->read_failed&&!c->write_failed)snprintf(c->io_error,sizeof(c->io_error),"RTP resync could not find frame");
+ return false;
+}
 static void rtcp_receive(conn_t *c,const unsigned char *p,size_t len){
  c->stats.rtcp_rx++;
  while(len>=4&&(p[0]>>6)==2){
@@ -292,6 +375,7 @@ static bool interleaved(conn_t *c){
  size_t payload=n-off;
  if((p[0]&32)&&n==kept){unsigned pad=p[n-1];if(!pad||pad>=payload)return true;payload-=pad;}
  uint16_t sq=be16(p+2);
+ c->stats.last_rtp_seq=sq;c->stats.last_rtp_size=n;
  rr_track(c,be32(p+8),sq,be32(p+4),now_ms());
  c->stats.source_ssrc=c->source_ssrc;
  if(n!=kept)c->stats.truncated_rtp++;
@@ -530,7 +614,7 @@ static int response_read(conn_t *c,int expected){
 }
 static int send_request(conn_t *c,const char *method,const char *uri,const char *extra){
  if(!make_auth(c,method,uri))return -2;
- int n=snprintf(c->req,sizeof(c->req),"%s %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: MQ-Camera/0.1.6\r\n%s%s%s%s%s\r\n",
+ int n=snprintf(c->req,sizeof(c->req),"%s %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: MQ-Camera/0.1.7\r\n%s%s%s%s%s\r\n",
   method,uri,++c->cseq,c->session[0]?"Session: ":"",c->session,c->session[0]?"\r\n":"",c->authorization,extra);
  if(n<0||n>=(int)sizeof(c->req)||!send_bytes(c,c->req,(size_t)n))return -1;
  return c->cseq;
@@ -539,7 +623,7 @@ static int open_socket(const camera_config_t *cfg);
 static bool reopen(conn_t *c){
  if(c->fd>=0)close(c->fd);
  c->fd=open_socket(c->cfg);
- c->pos=c->end=0;c->connection_close=false;c->cseq=0;c->io_error[0]=0;c->write_failed=false;
+ c->pos=c->end=0;c->connection_close=false;c->cseq=0;c->io_error[0]=0;c->write_failed=false;c->read_failed=false;
  c->session[0]=0;c->base[0]=0;
  return c->fd>=0;
 }
@@ -703,16 +787,28 @@ unsigned diag_run(const camera_config_t *cfg){
   int ready=readable(c,250);
   if(ready<0){if(errno==EINTR)continue;snprintf(c->io_error,sizeof(c->io_error),"TCP select errno %d",errno);fail_code(c,"TCP select",-1);break;}
   if(ready){
-   int first=byte_read(c);
+   if(!ensure_bytes(c,1,now_ms()+12000)){fail_code(c,"Stream closed",-1);break;}
+   unsigned first=(unsigned char)c->rx[c->pos];
+   int64_t boundary_deadline=now_ms()+5000;
    if(first=='$'){
+    if(!valid_boundary(c,false,boundary_deadline)){
+     if(c->read_failed||!recover_boundary(c,first)){fail_code(c,"RTP framing",-1);break;}
+     continue;
+    }
+    c->pos++;
     if(!interleaved(c)){fail_code(c,"RTP read",-1);break;}
    }else if(first=='\r'||first=='\n'){
+    c->pos++;
+   }else if(!control_boundary(c,boundary_deadline)){
+    if(c->read_failed||!recover_boundary(c,first)){fail_code(c,"TCP framing",-1);break;}
     continue;
-   }else if(first<0){
-    fail_code(c,"Stream closed",-1);break;
    }else{
-    int code=read_response(c,first);
-    if(code<0){fail_code(c,"RTSP response",-1);break;}
+    c->pos++;
+    int code=read_response(c,(int)first);
+    if(code<0){
+     if(c->read_failed||c->write_failed||!recover_boundary(c,first)){fail_code(c,"RTSP response",-1);break;}
+     continue;
+    }
     if(code>0&&pending&&(c->response_seq<0||c->response_seq==pending)){
      c->stats.last_rtsp_code=code;
      pending=0;
@@ -768,7 +864,8 @@ unsigned diag_run(const camera_config_t *cfg){
   close(c->fd);
  }
  unsigned delay=4;
- if(!received||c->stats.seconds<30){
+ if(received)failure_streak=0;
+ if(!received){
   if(failure_streak<5)failure_streak++;
   delay=4U<<failure_streak;
   if(delay>60)delay=60;

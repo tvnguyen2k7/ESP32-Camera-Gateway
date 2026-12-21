@@ -15,6 +15,7 @@ typedef struct {
  uint32_t other_channel, bad_rtp, truncated_rtp, rtp_channel, rtcp_channel, payload_type;
  uint32_t idr_frames, sps, pps, sdp_parameter_sets, bad_nal, other_nal, idr_interval_ms, max_idr_interval_ms, max_au_bytes, last_au_bytes, max_gop_bytes;
  char last_server_method[24];
+ uint32_t framing_errors, resync_ok, resync_failed, resync_bytes, last_resync_skip, last_bad_byte, last_rtp_seq, last_rtp_size;
  int last_rtsp_code;
 } diag_stats_t;
 unsigned diag_run(const camera_config_t *cfg);

@@ -28,7 +28,7 @@ jobs:
           (cd dist && sha256sum *.bin > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: MQ-Camera-Gateway-v0.1.6
+          name: MQ-Camera-Gateway-v0.1.7
           path: dist/
           if-no-files-found: error
   release:
@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: MQ-Camera-Gateway-v0.1.6
+          name: MQ-Camera-Gateway-v0.1.7
           path: dist
       - name: Publish diagnostic firmware
         env:
@@ -48,5 +48,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          tag="v0.1.6-build-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" dist/* --target "$SHA" --title "MQ Camera Gateway v0.1.6 (build ${GITHUB_RUN_NUMBER})" --notes "Bidirectional RTSP control, detailed sequence and H.264 keyframe/GOP metrics for HLS sizing. NVS and HTTP fixes retained. Hardware validation pending." --prerelease
+          tag="v0.1.7-build-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" dist/* --target "$SHA" --title "MQ Camera Gateway v0.1.7 (build ${GITHUB_RUN_NUMBER})" --notes "Bounded TCP framing recovery with validated RTP header, source and sequence; faster retry after media sessions; RTSP/RTCP and saved settings retained. Hardware validation pending." --prerelease
