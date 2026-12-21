@@ -19,6 +19,8 @@ typedef struct {
  char transport[8],fallback_reason[112];
  uint32_t udp_attempts,udp_sessions,tcp_attempts,tcp_sessions,udp_fallbacks;
  uint32_t udp_rtp,udp_rtcp,udp_foreign,udp_errors,udp_rr_errors,udp_local_rtp,udp_local_rtcp,udp_server_rtp,udp_server_rtcp;
+ uint32_t gap_events,max_rtp_idle_ms,contiguous_aus,damaged_aus,incomplete_aus;
+ uint32_t udp_max_batch,udp_full_batches,udp_max_poll_ms;
  int last_rtsp_code;
 } diag_stats_t;
 unsigned diag_run(const camera_config_t *cfg);
