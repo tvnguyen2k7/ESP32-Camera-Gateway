@@ -21,6 +21,9 @@
 #define URL_SIZE 640
 typedef struct {
  int fd, pos, end, cseq, pt, channel, rtcp_channel, timeout, response_seq;
+ int rtp_fd,rtcp_fd;
+ bool udp,transport_seen,transport_valid;
+ struct sockaddr_in peer,rtcp_peer;
  char io_error[64];
  bool connection_close, algorithm_explicit, write_failed, read_failed;
  unsigned nc;
@@ -52,8 +55,13 @@ static uint32_t attempts=0, sessions=0, auth_rejects=0, longest_session=0, failu
 static char last_error[112]="None";
 static uint32_t server_requests=0,control_errors=0;
 static uint32_t framing_errors=0,resync_ok=0,resync_failed=0,resync_bytes=0,last_resync_skip=0,last_bad_byte=0;
+static bool auto_udp=true;
+static uint32_t udp_attempts,udp_sessions,tcp_attempts,tcp_sessions,udp_fallbacks;
+static char fallback_reason[112]="None";
 static char last_server_method[24]="None";
 static void history(diag_stats_t *s){
+ s->udp_attempts=udp_attempts;s->udp_sessions=udp_sessions;s->tcp_attempts=tcp_attempts;s->tcp_sessions=tcp_sessions;s->udp_fallbacks=udp_fallbacks;
+ snprintf(s->fallback_reason,sizeof(s->fallback_reason),"%s",fallback_reason);
  s->attempts=attempts;s->sessions=sessions;s->auth_rejects=auth_rejects;
  s->longest_session=longest_session;s->server_requests=server_requests;s->control_errors=control_errors;
  s->framing_errors=framing_errors;s->resync_ok=resync_ok;s->resync_failed=resync_failed;
@@ -294,7 +302,11 @@ static bool rtcp_report(conn_t *c,int64_t now){
  s[8]=1;s[9]=(unsigned char)cn;memcpy(s+10,cname,(size_t)cn);
  size_t total=32+sn;
  b[0]='$';b[1]=(unsigned char)c->rtcp_channel;b[2]=(unsigned char)(total>>8);b[3]=(unsigned char)total;
- if(!send_bytes(c,b,total+4))return false;
+ if(c->udp){
+  c->next_rr=now+5000;
+  if(!c->rtcp_peer.sin_port)return true;
+  if(sendto(c->rtcp_fd,p,total,0,(struct sockaddr*)&c->rtcp_peer,sizeof(c->rtcp_peer))!=(ssize_t)total){c->stats.udp_rr_errors++;publish(c,NULL);return true;}
+ }else if(!send_bytes(c,b,total+4))return false;
  c->prior_expected=expected;c->prior_received=c->rr_received;
  c->stats.rtcp_tx++;c->next_rr=now+5000;
  publish(c,NULL);
@@ -353,15 +365,7 @@ static void h264_probe(conn_t *c,const unsigned char *p,size_t kept,size_t paylo
  if(c->au_bytes>c->stats.max_au_bytes)c->stats.max_au_bytes=c->au_bytes;
  if(marker)c->stats.last_au_bytes=c->au_bytes;
 }
-static bool interleaved(conn_t *c){
- unsigned char h[3];
- if(!read_exact(c,h,3))return false;
- unsigned n=be16(h+1);
- size_t kept=n>sizeof(c->packet)?sizeof(c->packet):n;
- if(!read_exact(c,c->packet,kept)||!read_exact(c,NULL,n-kept))return false;
- if(!c->streaming)return true;
- if(h[0]==c->rtcp_channel){if(n==kept)rtcp_receive(c,(const unsigned char*)c->packet,n);return true;}
- if(h[0]!=c->channel){c->stats.other_channel++;return true;}
+static bool rtp_packet(conn_t *c,size_t n,size_t kept){
  if(n<12){c->stats.bad_rtp++;return true;}
  const unsigned char *p=(const unsigned char*)c->packet;
  if((p[0]>>6)!=2||(p[1]&127)!=c->pt){c->stats.bad_rtp++;return true;}
@@ -393,6 +397,18 @@ static bool interleaved(conn_t *c){
  update_rates(c,c->last_video);
  return true;
 }
+static bool interleaved(conn_t *c){
+ unsigned char h[3];
+ if(!read_exact(c,h,3))return false;
+ unsigned n=be16(h+1);
+ size_t kept=n>sizeof(c->packet)?sizeof(c->packet):n;
+ if(!read_exact(c,c->packet,kept)||!read_exact(c,NULL,n-kept))return false;
+ if(!c->streaming)return true;
+ if(h[0]==c->rtcp_channel){if(n==kept)rtcp_receive(c,(const unsigned char*)c->packet,n);return true;}
+ if(h[0]!=c->channel){c->stats.other_channel++;return true;}
+ return rtp_packet(c,n,kept);
+}
+
 static bool param(const char *s,const char *key,char *out,size_t cap){
  size_t k=strlen(key);
  out[0]=0;
@@ -509,6 +525,93 @@ static int readable(conn_t *c,int ms){
  struct timeval tv={.tv_sec=ms/1000,.tv_usec=(ms%1000)*1000};
  return select(c->fd+1,&rd,NULL,NULL,&tv);
 }
+/* Bind consecutive unicast UDP ports to the same interface as RTSP. */
+static bool udp_open(conn_t *c){
+ struct sockaddr_in local={0};socklen_t n=sizeof(local);
+ if(getsockname(c->fd,(struct sockaddr*)&local,&n)<0||local.sin_family!=AF_INET)return false;
+ n=sizeof(c->peer);
+ if(getpeername(c->fd,(struct sockaddr*)&c->peer,&n)<0||c->peer.sin_family!=AF_INET)return false;
+ c->rtcp_peer=c->peer;c->rtcp_peer.sin_port=0;
+ for(unsigned i=0;i<16;i++){
+  unsigned port=49152+2*(esp_random()%8191);
+  int a=socket(AF_INET,SOCK_DGRAM,0),b=socket(AF_INET,SOCK_DGRAM,0);
+  bool ok=false;
+  if(a>=0&&b>=0){
+   local.sin_port=htons((uint16_t)port);
+   if(bind(a,(struct sockaddr*)&local,sizeof(local))==0){
+    local.sin_port=htons((uint16_t)(port+1));
+    if(bind(b,(struct sockaddr*)&local,sizeof(local))==0&&fcntl(a,F_SETFL,O_NONBLOCK)==0&&fcntl(b,F_SETFL,O_NONBLOCK)==0)ok=true;
+   }
+  }
+  if(ok){c->rtp_fd=a;c->rtcp_fd=b;c->stats.udp_local_rtp=port;c->stats.udp_local_rtcp=port+1;return true;}
+  if(a>=0)close(a);
+  if(b>=0)close(b);
+ }
+ return false;
+}
+static const char *transport_param(const char *v,const char *key){
+ size_t len=strlen(key);
+ while((v=strchr(v,';'))!=NULL){
+  v++;
+  while(*v==' '||*v=='\t')v++;
+  if(!strncasecmp(v,key,len)&&v[len]=='=')return v+len+1;
+ }
+ return NULL;
+}
+static bool port_pair(const char *t,unsigned *a,unsigned *b){
+ if(!t||!isdigit((unsigned char)*t))return false;
+ char *end=NULL;unsigned long first=strtoul(t,&end,10),second=first+1;
+ if(*end=='-'){t=end+1;if(!isdigit((unsigned char)*t))return false;second=strtoul(t,&end,10);}
+ if(!first||first>65535||!second||second>65535||(*end&&*end!=';'&&*end!=' '&&*end!='\t'))return false;
+ *a=(unsigned)first;*b=(unsigned)second;return true;
+}
+static bool udp_transport(conn_t *c,const char *v){
+ size_t n=strcspn(v,"; \t");
+ if(!((n==7&&!strncasecmp(v,"RTP/AVP",7))||(n==11&&!strncasecmp(v,"RTP/AVP/UDP",11))))return false;
+ if(strchr(v,',')||strstr(v,"multicast")||transport_param(v,"interleaved"))return false;
+ unsigned a,b;
+ const char *client=transport_param(v,"client_port"),*server=transport_param(v,"server_port");
+ if(client&&(!port_pair(client,&a,&b)||a!=c->stats.udp_local_rtp||b!=c->stats.udp_local_rtcp))return false;
+ if(server){
+  if(!port_pair(server,&a,&b))return false;
+  c->stats.udp_server_rtp=a;c->stats.udp_server_rtcp=b;c->rtcp_peer.sin_port=htons((uint16_t)b);
+ }
+ return true;
+}
+static void udp_receive(conn_t *c,int fd,bool rtcp){
+ for(unsigned i=0;i<8;i++){
+  struct sockaddr_in from={0};socklen_t len=sizeof(from);
+  ssize_t n=recvfrom(fd,c->packet,sizeof(c->packet),0,(struct sockaddr*)&from,&len);
+  if(n<0){if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)c->stats.udp_errors++;break;}
+  if(from.sin_family!=AF_INET||from.sin_addr.s_addr!=c->peer.sin_addr.s_addr){c->stats.udp_foreign++;continue;}
+  if(n>=(ssize_t)sizeof(c->packet)){c->stats.truncated_rtp++;continue;}
+  if(rtcp){
+   if(n<4||((unsigned char)c->packet[0]>>6)!=2||(unsigned char)c->packet[1]<192||(unsigned char)c->packet[1]>223){c->stats.udp_errors++;continue;}
+   c->rtcp_peer.sin_port=from.sin_port;c->stats.udp_server_rtcp=ntohs(from.sin_port);
+   c->stats.udp_rtcp++;rtcp_receive(c,(const unsigned char*)c->packet,(size_t)n);
+  }else{
+   uint32_t old=c->stats.packets;
+   rtp_packet(c,(size_t)n,(size_t)n);
+   if(c->stats.packets!=old){
+    c->stats.udp_rtp++;c->stats.udp_server_rtp=ntohs(from.sin_port);
+    if(!c->rtcp_peer.sin_port&&ntohs(from.sin_port)<65535){c->stats.udp_server_rtcp=ntohs(from.sin_port)+1;c->rtcp_peer.sin_port=htons((uint16_t)c->stats.udp_server_rtcp);}
+   }
+  }
+ }
+}
+static int poll_stream(conn_t *c,int ms){
+ if(!c->udp)return readable(c,ms);
+ bool buffered=c->pos<c->end;
+ fd_set rd;FD_ZERO(&rd);FD_SET(c->fd,&rd);FD_SET(c->rtp_fd,&rd);FD_SET(c->rtcp_fd,&rd);
+ int max=c->fd;if(c->rtp_fd>max)max=c->rtp_fd;if(c->rtcp_fd>max)max=c->rtcp_fd;
+ if(buffered)ms=0;
+ struct timeval tv={.tv_sec=ms/1000,.tv_usec=(ms%1000)*1000};
+ int rc=select(max+1,&rd,NULL,NULL,&tv);
+ if(rc<0)return rc;
+ if(FD_ISSET(c->rtp_fd,&rd))udp_receive(c,c->rtp_fd,false);
+ if(FD_ISSET(c->rtcp_fd,&rd))udp_receive(c,c->rtcp_fd,true);
+ return buffered||FD_ISSET(c->fd,&rd);
+}
 static int control_error(conn_t *c,const char *reason){
  control_errors++;
  if(!c->io_error[0])snprintf(c->io_error,sizeof(c->io_error),"%s",reason);
@@ -573,6 +676,8 @@ static int read_response(conn_t *c,int b){
    const char *t=strstr(v,"timeout=");
    if(t){int sec=atoi(t+8);if(sec>4&&sec<3600)c->timeout=sec;}
   }else if(status==200&&header(line,"Transport",&v)){
+   c->transport_seen=true;
+   if(c->udp)c->transport_valid=udp_transport(c,v);
    const char *t=strstr(v,"interleaved=");
    if(t){int ch=-1,rtcp=-1;int count=sscanf(t+12,"%d-%d",&ch,&rtcp);if(count>=1&&ch>=0&&ch<255){c->channel=ch;c->rtcp_channel=count==2&&rtcp>=0&&rtcp<=255?rtcp:ch+1;}}
   }
@@ -754,15 +859,17 @@ static const char *keep_method(bool get){return get?"GET_PARAMETER":"OPTIONS";}
 static int keep_send(conn_t *c,bool get){
  return send_request(c,keep_method(get),c->aggregate,get?"Content-Length: 0\r\n":"");
 }
-unsigned diag_run(const camera_config_t *cfg){
+static unsigned diag_run_mode(const camera_config_t *cfg,bool udp,bool automatic){
  conn_t *c=calloc(1,sizeof(*c));
  if(!c){diag_wait("Not enough heap for RTSP");return 10;}
- attempts++;
+ attempts++;if(udp)udp_attempts++;else tcp_attempts++;
+ c->udp=udp;c->rtp_fd=c->rtcp_fd=-1;
+ strcpy(c->stats.transport,udp?"UDP":"TCP");
  c->cfg=cfg;c->fd=-1;c->pt=-1;c->timeout=60;c->rtcp_channel=1;c->receiver_ssrc=esp_random();
  strcpy(c->stats.auth,"None");strcpy(c->stats.keepalive,"Not started");
  snprintf(c->url,sizeof(c->url),"rtsp://%s:%d%s",cfg->host,cfg->port,cfg->path);
- publish(c,"Connecting RTSP/TCP");
- bool received=false;
+ publish(c,udp?"Connecting RTSP; RTP/UDP":"Connecting RTSP; RTP/TCP");
+ bool received=false,try_transport=false;
  int status=-1;
  c->fd=open_socket(cfg);
  if(c->fd<0){fail_code(c,"TCP connect",-1);goto done;}
@@ -770,8 +877,18 @@ unsigned diag_run(const camera_config_t *cfg){
  if(status!=200){fail_code(c,"DESCRIBE",status);goto done;}
  if(!parse_sdp(c)){snprintf(last_error,sizeof(last_error),"No supported H.264 video track in SDP");publish(c,last_error);goto done;}
  publish(c,"H.264 detected; SETUP");
- status=request(c,"SETUP",c->track,"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
+ try_transport=true;
+ char offer[128];
+ if(udp){
+  if(!udp_open(c)){snprintf(c->io_error,sizeof(c->io_error),"Unable to bind UDP port pair");fail_code(c,"UDP sockets",-1);goto done;}
+  snprintf(offer,sizeof(offer),"Transport: RTP/AVP;unicast;client_port=%lu-%lu\r\n",(unsigned long)c->stats.udp_local_rtp,(unsigned long)c->stats.udp_local_rtcp);
+ }else strcpy(offer,"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
+ c->transport_seen=c->transport_valid=false;
+ status=request(c,"SETUP",c->track,offer);
  if(status!=200){fail_code(c,"SETUP",status);goto done;}
+ if(udp&&(!c->transport_seen||!c->transport_valid)){
+  snprintf(last_error,sizeof(last_error),"Camera did not negotiate unicast RTP/UDP");publish(c,last_error);goto done;
+ }
  c->stats.rtp_channel=(uint32_t)c->channel;c->stats.rtcp_channel=(uint32_t)c->rtcp_channel;
  if(!c->session[0]){snprintf(last_error,sizeof(last_error),"SETUP missing Session");publish(c,last_error);goto done;}
  c->streaming=true;c->start=c->last_window=c->last_video=now_ms();
@@ -784,13 +901,14 @@ unsigned diag_run(const camera_config_t *cfg){
  bool prefer_get=false,keep_get=false,auth_retry=false,fallback_done=false;
  for(;;){
   if(c->write_failed){fail_code(c,"RTSP send",-1);break;}
-  int ready=readable(c,250);
+  int ready=poll_stream(c,250);
   if(ready<0){if(errno==EINTR)continue;snprintf(c->io_error,sizeof(c->io_error),"TCP select errno %d",errno);fail_code(c,"TCP select",-1);break;}
   if(ready){
    if(!ensure_bytes(c,1,now_ms()+12000)){fail_code(c,"Stream closed",-1);break;}
    unsigned first=(unsigned char)c->rx[c->pos];
    int64_t boundary_deadline=now_ms()+12000;
    if(first=='$'){
+     if(c->udp){snprintf(c->io_error,sizeof(c->io_error),"Camera sent interleaved data in UDP mode");fail_code(c,"RTSP transport",-1);break;}
     if(!valid_boundary(c,false,boundary_deadline)){
      if(c->read_failed||!recover_boundary(c,first)){fail_code(c,"RTP framing",-1);break;}
      continue;
@@ -800,13 +918,13 @@ unsigned diag_run(const camera_config_t *cfg){
    }else if(first=='\r'||first=='\n'){
     c->pos++;
    }else if(!control_boundary(c,boundary_deadline)){
-    if(c->read_failed||!recover_boundary(c,first)){fail_code(c,"TCP framing",-1);break;}
+    if(c->udp||c->read_failed||!recover_boundary(c,first)){fail_code(c,"TCP framing",-1);break;}
     continue;
    }else{
     c->pos++;
     int code=read_response(c,(int)first);
     if(code<0){
-     if(c->read_failed||c->write_failed||!recover_boundary(c,first)){fail_code(c,"RTSP response",-1);break;}
+     if(c->udp||c->read_failed||c->write_failed||!recover_boundary(c,first)){fail_code(c,"RTSP response",-1);break;}
      continue;
     }
     if(code>0&&pending&&(c->response_seq<0||c->response_seq==pending)){
@@ -837,7 +955,7 @@ unsigned diag_run(const camera_config_t *cfg){
   if(c->peer_bye){snprintf(c->io_error,sizeof(c->io_error),"Camera sent RTCP BYE");fail_code(c,"Stream ended",-1);break;}
   if(c->have_source&&t>=c->next_rr&&!rtcp_report(c,t)){fail_code(c,"RTCP send",-1);break;}
   if(c->io_error[0]){fail_code(c,"RTSP I/O",-1);break;}
-  if(c->stats.packets&&!received){received=true;sessions++;publish(c,"Receiving H.264 RTP");}
+  if(c->stats.packets&&!received){received=true;sessions++;if(udp)udp_sessions++;else tcp_sessions++;publish(c,"Receiving H.264 RTP");}
   if(received&&t-c->start>=30000)failure_streak=0;
   if(t-c->last_video>12000){fail_code(c,"No video packets for 12s",-1);break;}
   if(pending&&t>=deadline){
@@ -863,6 +981,14 @@ unsigned diag_run(const camera_config_t *cfg){
   if(!c->io_error[0]&&c->session[0]&&status!=401&&c->aggregate[0])send_request(c,"TEARDOWN",c->aggregate,"");
   close(c->fd);
  }
+ if(c->rtp_fd>=0)close(c->rtp_fd);
+ if(c->rtcp_fd>=0)close(c->rtcp_fd);
+ bool fallback=automatic&&udp&&try_transport&&!received&&status!=401;
+ if(fallback){
+  auto_udp=false;udp_fallbacks++;
+  snprintf(fallback_reason,sizeof(fallback_reason),"%s",last_error);
+  publish(c,"UDP unavailable; retry with TCP");
+ }
  unsigned delay=4;
  if(received)failure_streak=0;
  if(!received){
@@ -871,8 +997,12 @@ unsigned diag_run(const camera_config_t *cfg){
   if(delay>60)delay=60;
   if(status==401&&delay<15)delay=15;
  }
+ if(fallback){delay=2;failure_streak=0;}
  c->stats.retry_seconds=delay;
  publish(c,NULL);
  free(c);
  return delay;
 }
+
+unsigned diag_run(const camera_config_t *cfg){return diag_run_mode(cfg,auto_udp,true);}
+unsigned diag_run_transport(const camera_config_t *cfg,bool udp){return diag_run_mode(cfg,udp,false);}

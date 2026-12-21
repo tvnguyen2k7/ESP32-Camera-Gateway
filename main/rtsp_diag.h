@@ -16,8 +16,12 @@ typedef struct {
  uint32_t idr_frames, sps, pps, sdp_parameter_sets, bad_nal, other_nal, idr_interval_ms, max_idr_interval_ms, max_au_bytes, last_au_bytes, max_gop_bytes;
  char last_server_method[24];
  uint32_t framing_errors, resync_ok, resync_failed, resync_bytes, last_resync_skip, last_bad_byte, last_rtp_seq, last_rtp_size;
+ char transport[8],fallback_reason[112];
+ uint32_t udp_attempts,udp_sessions,tcp_attempts,tcp_sessions,udp_fallbacks;
+ uint32_t udp_rtp,udp_rtcp,udp_foreign,udp_errors,udp_rr_errors,udp_local_rtp,udp_local_rtcp,udp_server_rtp,udp_server_rtcp;
  int last_rtsp_code;
 } diag_stats_t;
 unsigned diag_run(const camera_config_t *cfg);
+unsigned diag_run_transport(const camera_config_t *cfg,bool udp);
 void diag_get(diag_stats_t *out);
 void diag_wait(const char *state);
