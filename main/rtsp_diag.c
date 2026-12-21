@@ -39,7 +39,8 @@ typedef struct {
  uint32_t au_ts, au_bytes, idr_ts, gop_bytes;
  int64_t start, last_window, last_video, last_udp_poll;
  bool quality_have_au,quality_bad,quality_previous_marker;
- uint32_t quality_ts;
+ uint32_t quality_ts,clean_gop_bytes;
+ bool clean_gop_valid;
  uint32_t window_bytes, window_frames;
  char rx[RX_SIZE], body[BODY_SIZE], packet[PACKET_SIZE];
  char url[URL_SIZE], track[URL_SIZE], base[URL_SIZE], aggregate[URL_SIZE];
@@ -74,6 +75,12 @@ static void history(diag_stats_t *s){
 static void publish(conn_t *c, const char *state) {
  if(state) snprintf(c->stats.state,sizeof(c->stats.state),"%s",state);
  if(c->stats.seconds>longest_session)longest_session=c->stats.seconds;
+ uint64_t expected=(uint64_t)c->stats.packets+c->stats.gaps;
+ c->stats.gap_permille=expected?(uint32_t)((uint64_t)c->stats.gaps*1000/expected):0;
+ if(c->stats.seconds){
+  c->stats.avg_kbps=(uint32_t)((uint64_t)c->stats.bytes*8/(1000ULL*c->stats.seconds));
+  c->stats.avg_fps_x10=(uint32_t)((uint64_t)c->stats.frames*10/c->stats.seconds);
+ }
  history(&c->stats);
  portENTER_CRITICAL(&mux);
  published=c->stats;
@@ -338,12 +345,99 @@ static void update_rates(conn_t *c,int64_t t){
  if(elapsed>=1000){
   c->stats.kbps=(uint32_t)((uint64_t)c->window_bytes*8/elapsed);
   c->stats.fps_x10=(uint32_t)((uint64_t)c->window_frames*10000/elapsed);
+  if(c->stats.kbps>c->stats.peak_kbps)c->stats.peak_kbps=c->stats.kbps;
   c->window_bytes=0;c->window_frames=0;c->last_window=t;
   publish(c,NULL);
  }
 }
 /* Inspect compressed H.264 only; no decoded image or full-frame allocation.
  * These sizes help choose a future HLS buffer. Count IDR access units, not fragments. */
+/* Parse only bounded SPS RBSP fields needed for profile/size. No decoder,
+ * no full picture/GOP allocation. Reject malformed/truncated SPS. */
+typedef struct {const unsigned char *p;size_t n,bit;bool bad;} sps_bits_t;
+static unsigned sps_bits(sps_bits_t *b,unsigned count){
+ unsigned v=0;
+ if(count>31||b->bit+count>b->n*8){b->bad=true;return 0;}
+ for(unsigned i=0;i<count;i++,b->bit++)v=(v<<1)|((b->p[b->bit/8]>>(7-b->bit%8))&1);
+ return v;
+}
+static uint32_t sps_ue(sps_bits_t *b){
+ unsigned z=0;
+ while(!b->bad&&!sps_bits(b,1)){if(++z>24){b->bad=true;return 0;}}
+ if(b->bad)return 0;
+ return ((1U<<z)-1)+sps_bits(b,z);
+}
+static int32_t sps_se(sps_bits_t *b){
+ uint32_t u=sps_ue(b);return (u&1)?(int32_t)((u+1)/2):-(int32_t)(u/2);
+}
+static bool sps_probe(conn_t *c,const unsigned char *nal,size_t n){
+ if(n<5||n>256||(nal[0]&31)!=7||(nal[0]&128))return false;
+ unsigned char rbsp[256];size_t j=0;unsigned zeros=0;
+ for(size_t i=1;i<n;i++){
+  if(zeros>=2&&nal[i]==3){if(i+1>=n||nal[i+1]>3)return false;zeros=0;continue;}
+  rbsp[j++]=nal[i];zeros=nal[i]==0?zeros+1:0;
+ }
+ sps_bits_t b={.p=rbsp,.n=j};
+ unsigned profile=sps_bits(&b,8),constraints=sps_bits(&b,8),level=sps_bits(&b,8);
+ if(sps_ue(&b)>31)return false;
+ unsigned chroma=1,separate=0;
+ switch(profile){
+ case 100:case 110:case 122:case 244:case 44:case 83:case 86:case 118:case 128:case 138:case 139:case 134:case 135:case 144:
+  chroma=sps_ue(&b);if(chroma>3)return false;
+  if(chroma==3)separate=sps_bits(&b,1);
+  if(sps_ue(&b)>6||sps_ue(&b)>6)return false;
+  sps_bits(&b,1);
+  if(sps_bits(&b,1)){
+   for(unsigned i=0;i<(chroma==3?12U:8U)&&!b.bad;i++){
+    if(sps_bits(&b,1)){
+     int last=8,next=8;
+     for(unsigned k=0;k<(i<6?16U:64U)&&!b.bad;k++){
+      if(next){int delta=sps_se(&b);next=(last+delta)%256;if(next<0)next+=256;}
+      if(next)last=next;
+     }
+    }
+   }
+  }
+  break;
+ default:break;
+ }
+ if(sps_ue(&b)>12)return false; /* log2_max_frame_num_minus4 */
+ unsigned poc=sps_ue(&b);
+ if(poc==0){if(sps_ue(&b)>12)return false;}
+ else if(poc==1){
+  sps_bits(&b,1);sps_se(&b);sps_se(&b);
+  unsigned cycle=sps_ue(&b);if(cycle>255)return false;
+  for(unsigned i=0;i<cycle&&!b.bad;i++)sps_se(&b);
+ }else if(poc!=2)return false;
+ sps_ue(&b);sps_bits(&b,1);
+ unsigned w=sps_ue(&b),h=sps_ue(&b);
+ if(w>511||h>511)return false;
+ unsigned frame=sps_bits(&b,1);if(!frame)sps_bits(&b,1);
+ sps_bits(&b,1);
+ unsigned left=0,right=0,top=0,bottom=0;
+ if(sps_bits(&b,1)){left=sps_ue(&b);right=sps_ue(&b);top=sps_ue(&b);bottom=sps_ue(&b);}
+ unsigned ca=separate?0:chroma;
+ unsigned crop_x=ca==1||ca==2?2:1,crop_y=(ca==1?2:1)*(2-frame);
+ unsigned width=(w+1)*16,height=(2-frame)*(h+1)*16;
+ uint64_t dx=(uint64_t)crop_x*(left+(uint64_t)right),dy=(uint64_t)crop_y*(top+(uint64_t)bottom);
+ if(b.bad||dx>=width||dy>=height)return false;
+ c->stats.video_width=width-(unsigned)dx;c->stats.video_height=height-(unsigned)dy;
+ c->stats.h264_profile=profile;c->stats.h264_constraints=constraints;c->stats.h264_level=level;
+ c->stats.sps_parsed++;
+ return true;
+}
+static void sdp_sps_probe(conn_t *c,const char *v){
+ /* sprop-parameter-sets are comma-separated Base64 NAL units. */
+ while(*v&&*v!=';'&&!isspace((unsigned char)*v)){
+  size_t len=strcspn(v,",; \t");
+  if(!len||len>344)return;
+  unsigned char encoded[348],decoded[256];memcpy(encoded,v,len);
+  size_t padded=len;while(padded%4)encoded[padded++]='=';
+  size_t n=0;
+  if(!mbedtls_base64_decode(decoded,sizeof(decoded),&n,encoded,padded)&&n&&(decoded[0]&31)==7)sps_probe(c,decoded,n);
+  v+=len;if(*v!=',')break;v++;
+ }
+}
 static void nal_seen(conn_t *c,unsigned type){
  if(type==5)c->au_idr=true;
  else if(type==7)c->stats.sps++;
@@ -355,13 +449,13 @@ static void h264_probe(conn_t *c,const unsigned char *p,size_t kept,size_t paylo
  }
  bool was_idr=c->au_idr;
  unsigned type=p[0]&31;
- if(type>=1&&type<=23)nal_seen(c,type);
+ if(type>=1&&type<=23){nal_seen(c,type);if(type==7&&kept==payload)sps_probe(c,p,kept);}
  else if(type==24){
   size_t i=1;
   while(i+2<=kept){
    size_t n=be16(p+i);i+=2;
    if(!n||n>kept-i){c->stats.bad_nal++;break;}
-   nal_seen(c,p[i]&31);i+=n;
+   nal_seen(c,p[i]&31);if((p[i]&31)==7)sps_probe(c,p+i,n);i+=n;
   }
  }else if(type==28&&kept>=2){if(p[1]&128)nal_seen(c,p[1]&31);}
  else c->stats.other_nal++;
@@ -416,6 +510,7 @@ static bool rtp_packet(conn_t *c,size_t n,size_t kept){
  uint32_t source=be32(p+8),ts=be32(p+4);
  int64_t t=now_ms();
  bool contiguous=c->have_source&&source==c->source_ssrc&&(uint16_t)(c->ext_seq+1)==sq&&n==kept;
+ if(!contiguous||(c->quality_have_au&&ts!=c->quality_ts&&!c->quality_previous_marker))c->clean_gop_valid=false;
  if(c->stats.packets){
   uint32_t idle=(uint32_t)(t-c->last_video);
   if(idle>c->stats.max_rtp_idle_ms)c->stats.max_rtp_idle_ms=idle;
@@ -433,6 +528,15 @@ static bool rtp_packet(conn_t *c,size_t n,size_t kept){
  c->window_bytes+=(uint32_t)payload;
  if(n>c->stats.biggest_packet)c->stats.biggest_packet=n;
  if((p[1]&128)&&(!c->have_frame||c->ts!=ts)){
+  /* Count completed sequence-contiguous IDRs/GOPs separately. Bytes are
+   * received RTP H.264 payload, not actual MPEG-TS segment sizes. */
+  if(c->quality_bad){c->clean_gop_valid=false;if(c->au_idr)c->stats.damaged_idrs++;}
+  else if(c->au_idr){
+   c->stats.contiguous_idrs++;
+   if(c->au_bytes>c->stats.max_contiguous_idr_bytes)c->stats.max_contiguous_idr_bytes=c->au_bytes;
+   if(c->clean_gop_valid){c->stats.contiguous_gops++;if(c->clean_gop_bytes>c->stats.max_contiguous_gop_bytes)c->stats.max_contiguous_gop_bytes=c->clean_gop_bytes;}
+   c->clean_gop_valid=true;c->clean_gop_bytes=c->au_bytes;
+  }else if(c->clean_gop_valid)c->clean_gop_bytes+=c->au_bytes;
   c->stats.frames++;c->window_frames++;c->ts=ts;c->have_frame=true;
  }
  c->last_video=now_ms();
@@ -622,7 +726,7 @@ static bool udp_transport(conn_t *c,const char *v){
 }
 static void udp_receive(conn_t *c,int fd,bool rtcp){
  unsigned count=0;
- const unsigned limit=rtcp?8:32;
+ const unsigned limit=rtcp?8:48;
  for(;count<limit;count++){
   struct sockaddr_in from={0};socklen_t len=sizeof(from);
   ssize_t n=recvfrom(fd,c->packet,sizeof(c->packet),0,(struct sockaddr*)&from,&len);
@@ -787,7 +891,7 @@ static int response_read(conn_t *c,int expected){
 }
 static int send_request(conn_t *c,const char *method,const char *uri,const char *extra){
  if(!make_auth(c,method,uri))return -2;
- int n=snprintf(c->req,sizeof(c->req),"%s %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: MQ-Camera/0.1.9\r\n%s%s%s%s%s\r\n",
+ int n=snprintf(c->req,sizeof(c->req),"%s %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: MQ-Camera/0.1.10\r\n%s%s%s%s%s\r\n",
   method,uri,++c->cseq,c->session[0]?"Session: ":"",c->session,c->session[0]?"\r\n":"",c->authorization,extra);
  if(n<0||n>=(int)sizeof(c->req)||!send_bytes(c,c->req,(size_t)n))return -1;
  return c->cseq;
@@ -874,7 +978,8 @@ static bool parse_sdp(conn_t *c){
    if(video)strcpy(control,v);
    else if(!seen_media)strcpy(aggregate,v);
   }else if(video&&!strncmp(line,"a=fmtp:",7)){
-   if(strstr(line,"sprop-parameter-sets="))c->stats.sdp_parameter_sets=1;
+   const char *sets=strstr(line,"sprop-parameter-sets=");
+   if(sets){c->stats.sdp_parameter_sets=1;sdp_sps_probe(c,sets+sizeof("sprop-parameter-sets=")-1);}
   }else if(video&&!strncmp(line,"a=rtpmap:",9)){
    int p=-1;char codec[32];
    if(sscanf(line+9,"%d %31[^/]",&p,codec)==2&&p>=0&&p<128&&!strcasecmp(codec,"H264"))pt=p;

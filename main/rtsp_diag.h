@@ -21,6 +21,9 @@ typedef struct {
  uint32_t udp_rtp,udp_rtcp,udp_foreign,udp_errors,udp_rr_errors,udp_local_rtp,udp_local_rtcp,udp_server_rtp,udp_server_rtcp;
  uint32_t gap_events,max_rtp_idle_ms,contiguous_aus,damaged_aus,incomplete_aus;
  uint32_t udp_max_batch,udp_full_batches,udp_max_poll_ms;
+ uint32_t video_width,video_height,h264_profile,h264_constraints,h264_level,sps_parsed;
+ uint32_t gap_permille,avg_kbps,avg_fps_x10,peak_kbps;
+ uint32_t contiguous_idrs,damaged_idrs,contiguous_gops,max_contiguous_idr_bytes,max_contiguous_gop_bytes;
  int last_rtsp_code;
 } diag_stats_t;
 unsigned diag_run(const camera_config_t *cfg);
